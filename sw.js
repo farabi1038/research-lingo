@@ -1,6 +1,6 @@
 // Offline support. Network-first so re-imported papers show up right away when online;
 // falls back to the cached copy when offline. Bump VERSION if you change the file list.
-const VERSION = "research-lingo-v4";
+const VERSION = "research-lingo-v5"; // the deploy appends the commit id, so every deploy is a new version
 const SHELL = [
   "./", "./index.html", "./styles.css", "./manifest.webmanifest",
   "./js/engine.js", "./js/lookup.js", "./js/app.js",
@@ -27,7 +27,8 @@ self.addEventListener("fetch", (e) => {
     const cache = await caches.open(VERSION);
     try {
       const res = await Promise.race([
-        fetch(req),
+        // "no-cache" = ask the server if the file changed (skips GitHub's 10-minute browser cache)
+        fetch(req.mode === "navigate" ? req.url : req, { cache: "no-cache" }),
         new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 4000)),
       ]);
       if (res.ok) cache.put(req, res.clone());

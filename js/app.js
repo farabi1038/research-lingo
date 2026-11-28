@@ -66,6 +66,7 @@
   const LIST_COLORS = ["#0369a1", "#be185d", "#4d7c0f", "#7c2d12", "#6d28d9", "#0f766e"];
   const OWN_NAMES = ["Ibne Farabi Shihab", "Sanjeda Akter"];
   const LEGACY_KEY = "research-lingo-v1"; // single-user storage from before profiles existed
+  const APP_VERSION = "dev"; // replaced with the commit id at deploy (tools/build_web.sh)
 
   const THREAD_ICON = {
     "Compression & efficient inference": "🗜️",
@@ -128,6 +129,7 @@
         p.list.push({ id, name: "Me", color: PROFILE_COLORS[0], createdAt: E.today() });
         localStorage.setItem(profKey(id), legacy);
         p.active = id;
+        p.welcome = true; // show "Who's reading?" once so people discover profiles
       }
       saveProfiles(p);
     }
@@ -955,6 +957,7 @@
       </section>
 
       <section class="card">
+        <p class="hint">Version ${esc(APP_VERSION)}</p>
         <h3>Danger zone</h3>
         <button class="btn danger" data-act="reset">Reset ${esc(me.name)}'s progress</button>
       </section>`;
@@ -1488,12 +1491,24 @@
   if (KEY) { initBadges(); save(); checkNotices(); }
   ui.tab = (location.hash || "#path").slice(1);
   if (!["path", "library", "stats", "settings", "who"].includes(ui.tab)) ui.tab = "path";
+  if (profiles.welcome) {
+    delete profiles.welcome; saveProfiles();
+    ui.tab = "who";
+    setTimeout(() => toast("New: profiles! Your progress is in “Me” — rename it in Settings or add another person.", 6000), 300);
+  }
   renderAll();
   if (handleDeepLink()) renderAll();
   if (NATIVE) { refreshRemoteData(); queueReminders(); }
 
   if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
-    navigator.serviceWorker.register("sw.js").catch(() => {});
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloading = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => { // a new version just took over
+      if (hadController && !reloading) { reloading = true; if (KEY) save(); location.reload(); }
+    });
+    navigator.serviceWorker.register("sw.js").then((reg) => {
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) reg.update().catch(() => {}); });
+    }).catch(() => {});
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 })();
