@@ -1,0 +1,4 @@
+{
+  "_help": "Fix a paper's unit: key = arXiv ID (\"arXiv:2507.02074\") or exact title; value = \"published\", \"under_review\" or \"hide\". Then re-run tools/fetch_own_papers.py.",
+  "arXiv:2405.14876": "hide"
+}
