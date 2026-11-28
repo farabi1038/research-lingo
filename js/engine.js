@@ -11,7 +11,15 @@
     session: { xp: 20, label: "Focused reading session (~25 min)", icon: "📖" },
     notes:   { xp: 15, label: "Wrote takeaways / answered the key question", icon: "✍️" },
     finish:  { xp: 40, label: "Finished the paper", icon: "🏁" },
+    // Logged by the section checklist and the focus timer (not shown as quick-log buttons).
+    section: { xp: 5, label: "Read a section", icon: "📑", hidden: true },
+    timer:   { xp: 0, label: "Focus timer", icon: "⏱️", hidden: true, variable: true },
   };
+
+  var SECTIONS = ["Abstract", "Introduction", "Method", "Experiments", "Results & discussion", "Conclusion"];
+  var TIMER_MAX_MIN = 180;
+  function timerXp(minutes) { return Math.round(Math.min(minutes, TIMER_MAX_MIN) * 0.8); } // 25 min = 20 XP
+  var WEEKLY_GOALS = [1, 2, 3, 5];
 
   var GOALS = [
     { xp: 10, name: "Casual", hint: "one skim a day" },
@@ -47,9 +55,9 @@
     return {
       version: 1,
       createdAt: today(now),
-      settings: { dailyGoal: 20 },
+      settings: { dailyGoal: 20, weeklyPapers: 2 },
       goalByDate: {},   // goal in effect on each day, so changing your goal never rewrites history
-      log: [],          // { id, date, ts, paperId, action, xp }
+      log: [],          // { id, date, ts, paperId, action, xp, minutes?, section? }
       papers: {},       // id -> { status: "not_started"|"reading"|"read", notes, startedAt, finishedAt }
       custom: [],       // papers you added (from Library or manually)
       seenBadges: [],
@@ -136,24 +144,33 @@
     return state.papers[id] || { status: "not_started", notes: "" };
   }
 
-  var OWN_UNITS = { published: "Our papers · Published", under_review: "Our papers · Under review" };
+  var OWN_UNITS = { published: "Published", under_review: "Under review" };
+  var ADDITIONS = "My additions";
 
-  // Reading path = spreadsheet "Read first" list, then your own papers, then papers you added.
-  function allPathPapers(state, pathData, ownData) {
+  // Reading path = spreadsheet "Read first" list, then your own papers, then shared lists
+  // (papers/shared.csv), then your own lists, with "My additions" last.
+  function allPathPapers(state, pathData, ownData, sharedData) {
     var base = pathData.map(function (p) {
-      return Object.assign({}, p, { unit: p.tier || "Read first" });
+      return Object.assign({}, p, { unit: p.tier || "Read first", track: "reading" });
     });
     var seen = {};
     base.forEach(function (p) { seen[p.id] = true; });
     var own = (ownData || []).filter(function (p) { return !seen[p.id]; }).map(function (p) {
       seen[p.id] = true;
-      return Object.assign({}, p, { unit: OWN_UNITS[p.status] || OWN_UNITS.under_review, own: true });
+      return Object.assign({}, p, { unit: OWN_UNITS[p.status] || OWN_UNITS.under_review, own: true, track: "ours" });
     });
     own.sort(function (a, b) { return (a.status === "published" ? 0 : 1) - (b.status === "published" ? 0 : 1); });
-    var custom = state.custom.filter(function (p) { return !seen[p.id]; }).map(function (p) {
-      return Object.assign({}, p, { unit: "My additions" });
+    var shared = (sharedData || []).filter(function (p) { return !seen[p.id]; }).map(function (p) {
+      seen[p.id] = true;
+      return Object.assign({}, p, { unit: p.list || "Shared list", shared: true, track: "shared" });
     });
-    return base.concat(own, custom).map(function (p, i) {
+    var custom = state.custom.filter(function (p) { return !seen[p.id]; }).map(function (p) {
+      return Object.assign({}, p, { unit: p.list || ADDITIONS, custom: true, track: "mine" });
+    });
+    var firstSeen = {};
+    custom.forEach(function (p, i) { if (!(p.unit in firstSeen)) firstSeen[p.unit] = p.unit === ADDITIONS ? 1e9 : i; });
+    custom.sort(function (a, b) { return firstSeen[a.unit] - firstSeen[b.unit]; });
+    return base.concat(own, shared, custom).map(function (p, i) {
       return Object.assign(p, { order: i < base.length ? p.order : i + 1 });
     });
   }
@@ -169,6 +186,21 @@
   }
 
   /* ---------- badges ---------- */
+  /* ---------- tracking helpers ---------- */
+  function sectionsDone(state, paperId) {
+    var done = {};
+    state.log.forEach(function (e) { if (e.paperId === paperId && e.action === "section") done[e.section] = e.id; });
+    return done; // section name -> log entry id
+  }
+  function totalMinutes(state) { return state.log.reduce(function (s, e) { return s + (e.minutes || 0); }, 0); }
+  function weekStart(day) { var d = parseDay(day); return addDays(day, -((d.getDay() + 6) % 7)); } // Monday
+  function finishedBetween(state, from, to) {
+    return Object.keys(state.papers).filter(function (id) {
+      var p = state.papers[id];
+      return p.status === "read" && p.finishedAt && p.finishedAt >= from && p.finishedAt <= to;
+    }).length;
+  }
+
   function computeBadges(state, papers, streak) {
     var counts = paperCounts(state, papers);
     var xp = totalXp(state);
@@ -183,6 +215,7 @@
       return ps.length > 0 && ps.every(function (p) { return paperState(state, p.id).status === "read"; });
     };
     var hours = state.log.map(function (e) { return new Date(e.ts).getHours(); });
+    var sectionCount = state.log.filter(function (e) { return e.action === "section"; }).length;
 
     var list = [
       ["first-step", "🌱", "First step", "Log any reading activity", state.log.length > 0],
@@ -203,6 +236,9 @@
       ["level-10", "🏆", "Level 10", "Reach level 10", lvl >= 10],
       ["early-bird", "🌅", "Early bird", "Log a session before 8 am", hours.some(function (h) { return h < 8; })],
       ["night-owl", "🦉", "Night owl", "Log a session after 11 pm", hours.some(function (h) { return h >= 23; })],
+      ["sections-20", "📑", "Section by section", "Check off 20 paper sections", sectionCount >= 20],
+      ["focus-60", "🧘", "Deep work", "One focus timer of 60+ minutes", state.log.some(function (e) { return (e.minutes || 0) >= 60; })],
+      ["hours-10", "⏳", "10 focused hours", "600 minutes on the focus timer", totalMinutes(state) >= 600],
     ];
     return list.map(function (b) {
       return { id: b[0], icon: b[1], name: b[2], desc: b[3], earned: !!b[4] };
@@ -212,13 +248,18 @@
   /* ---------- mutations ---------- */
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 
-  function logAction(state, paperId, action, now) {
+  // extra: { minutes } for "timer", { section } for "section"
+  function logAction(state, paperId, action, now, extra) {
     var a = ACTIONS[action];
     if (!a) throw new Error("unknown action " + action);
     now = now || new Date();
+    extra = extra || {};
     var d = today(now);
     if (!state.goalByDate[d]) state.goalByDate[d] = state.settings.dailyGoal;
-    var entry = { id: uid(), date: d, ts: now.getTime(), paperId: paperId, action: action, xp: a.xp };
+    var xp = action === "timer" ? timerXp(extra.minutes || 0) : a.xp;
+    var entry = { id: uid(), date: d, ts: now.getTime(), paperId: paperId, action: action, xp: xp };
+    if (action === "timer") entry.minutes = Math.min(Math.round(extra.minutes || 0), TIMER_MAX_MIN);
+    if (action === "section") entry.section = extra.section;
     state.log.push(entry);
     var ps = Object.assign({ status: "not_started", notes: "" }, state.papers[paperId]);
     if (ps.status === "not_started") { ps.status = "reading"; ps.startedAt = d; }
@@ -227,13 +268,27 @@
     return entry;
   }
 
+  // Check / uncheck a section. Unchecking removes its XP so the checklist can't be farmed.
+  function toggleSection(state, paperId, section, now) {
+    var done = sectionsDone(state, paperId);
+    if (done[section]) {
+      state.log = state.log.filter(function (e) { return e.id !== done[section]; });
+      return false;
+    }
+    logAction(state, paperId, "section", now, { section: section });
+    return true;
+  }
+
   function setGoal(state, xp, now) {
     state.settings.dailyGoal = xp;
     state.goalByDate[today(now)] = xp;
   }
 
   var api = {
-    ACTIONS: ACTIONS, GOALS: GOALS, OWN_UNITS: OWN_UNITS, RANKS: RANKS, MAX_FREEZES: MAX_FREEZES, FREEZE_EVERY: FREEZE_EVERY,
+    ACTIONS: ACTIONS, GOALS: GOALS, OWN_UNITS: OWN_UNITS, ADDITIONS: ADDITIONS,
+    SECTIONS: SECTIONS, TIMER_MAX_MIN: TIMER_MAX_MIN, WEEKLY_GOALS: WEEKLY_GOALS, timerXp: timerXp,
+    sectionsDone: sectionsDone, totalMinutes: totalMinutes, weekStart: weekStart, finishedBetween: finishedBetween,
+    toggleSection: toggleSection, RANKS: RANKS, MAX_FREEZES: MAX_FREEZES, FREEZE_EVERY: FREEZE_EVERY,
     dayKey: dayKey, parseDay: parseDay, addDays: addDays, today: today,
     emptyState: emptyState, xpByDay: xpByDay, goalFor: goalFor, computeStreak: computeStreak,
     levelStart: levelStart, levelInfo: levelInfo, totalXp: totalXp,

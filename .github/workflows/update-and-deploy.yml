@@ -1,0 +1,59 @@
+# Keeps the site fresh with zero effort:
+#  - every push to main (e.g. editing papers/shared.csv on github.com) rebuilds and deploys
+#  - every Monday it re-checks the homepage + arXiv for new / newly accepted papers
+#  - Actions tab -> "Update papers & deploy" -> "Run workflow" refreshes on demand
+name: Update papers & deploy
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refresh "Our papers" (homepage + arXiv)
+        run: python3 tools/fetch_own_papers.py
+        continue-on-error: true   # if arXiv is down, keep the current list
+
+      - name: Build shared lists from papers/shared.csv
+        run: python3 tools/build_shared.py
+
+      - name: Run tests
+        run: node --test tests/engine.test.js tests/lookup.test.js
+
+      - name: Commit refreshed data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/own.js data/shared.js
+          git diff --cached --quiet || (git commit -m "Auto-update paper lists" && git push)
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -116,7 +116,44 @@ test("path = read-first, then own papers (published before under review), then a
   const all = E.allPathPapers(s, path, own);
   assert.deepEqual(all.map((p) => p.id), ["a", "b", "p1", "u1", "c1"]);
   assert.deepEqual(all.map((p) => p.order), [1, 2, 3, 4, 5]);
-  assert.equal(all[2].unit, E.OWN_UNITS.published);
+  assert.equal(all[2].unit, "Published");
   assert.equal(all[3].unit, E.OWN_UNITS.under_review);
   assert.equal(all[4].unit, "My additions");
+});
+
+test("focus timer: XP scales with minutes and is capped", () => {
+  const s = E.emptyState();
+  const e = E.logAction(s, "p", "timer", at("2026-03-01"), { minutes: 25 });
+  assert.equal(e.xp, 20); assert.equal(e.minutes, 25);
+  const long = E.logAction(s, "p", "timer", at("2026-03-01"), { minutes: 500 });
+  assert.equal(long.minutes, E.TIMER_MAX_MIN); assert.equal(long.xp, E.timerXp(E.TIMER_MAX_MIN));
+  assert.equal(E.totalMinutes(s), 25 + E.TIMER_MAX_MIN);
+  assert.equal(s.papers.p.status, "reading");
+});
+
+test("section checklist toggles XP on and off", () => {
+  const s = E.emptyState();
+  assert.equal(E.toggleSection(s, "p", "Method", at("2026-03-01")), true);
+  assert.equal(E.totalXp(s), 5);
+  assert.ok(E.sectionsDone(s, "p").Method);
+  assert.equal(E.toggleSection(s, "p", "Method", at("2026-03-01")), false);
+  assert.equal(E.totalXp(s), 0);
+});
+
+test("weekly counts use Monday-start weeks", () => {
+  assert.equal(E.weekStart("2026-11-27"), "2026-11-23"); // Friday -> Monday
+  assert.equal(E.weekStart("2026-11-23"), "2026-11-23");
+  assert.equal(E.weekStart("2026-11-29"), "2026-11-23"); // Sunday
+  const s = E.emptyState();
+  E.logAction(s, "a", "finish", at("2026-11-24"));
+  E.logAction(s, "b", "finish", at("2026-11-20"));
+  assert.equal(E.finishedBetween(s, "2026-11-23", "2026-11-29"), 1);
+});
+
+test("shared lists and custom lists are ordered, My additions last", () => {
+  const s = E.emptyState();
+  s.custom.push({ id: "c1", t: "x" }, { id: "c2", t: "y", list: "Thesis" }, { id: "c3", t: "z", list: "Thesis" });
+  const all = E.allPathPapers(s, [{ id: "a", order: 1, tier: "Start here" }], [], [{ id: "s1", list: "Reading group" }]);
+  assert.deepEqual(all.map((p) => p.unit), ["Start here", "Reading group", "Thesis", "Thesis", "My additions"]);
+  assert.deepEqual(all.map((p) => p.track), ["reading", "shared", "mine", "mine", "mine"]);
 });
