@@ -1,6 +1,6 @@
 // Offline support. Network-first so re-imported papers show up right away when online;
 // falls back to the cached copy when offline. Bump VERSION if you change the file list.
-const VERSION = "research-lingo-v3";
+const VERSION = "research-lingo-v4";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./manifest.webmanifest",
   "./js/engine.js", "./js/lookup.js", "./js/app.js",

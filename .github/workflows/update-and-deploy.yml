@@ -43,10 +43,13 @@ jobs:
           git add data/own.js data/shared.js
           git diff --cached --quiet || (git commit -m "Auto-update paper lists" && git push)
 
+      - name: Assemble the website (web files only)
+        run: tools/build_web.sh _site
+
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
 
   deploy:
     needs: build

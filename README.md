@@ -6,6 +6,14 @@ A daily paper-reading habit app with streaks, XP, levels and badges. Papers are 
 
 It's a static Progressive Web App, so there's no server and no build step. Progress is stored in each person's own browser.
 
+## Profiles: everyone keeps their own track
+
+When the app opens it asks **"Who's reading?"**. Each person gets their own profile with their own track, streak, XP, notes, lists, timer and goals. Several people can share one phone or laptop, and switching takes one tap on the avatar in the top bar.
+
+- **Personal link:** `https://farabi1038.github.io/research-lingo/?u=YourName` opens straight into that person's profile and creates it on first visit. Bookmark it or add it to your home screen.
+- Profiles stay on the device; nothing is uploaded. They keep people's progress apart, but they aren't passwords: anyone holding the device can switch profiles.
+- Backups (Settings → Export) cover the current profile only.
+
 ## Tracks
 
 When you first open the app you choose a track. You can switch any time from the pills on the Tracks tab or from Settings.

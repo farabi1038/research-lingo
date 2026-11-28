@@ -3,13 +3,69 @@
   "use strict";
 
   const E = window.RLEngine;
-  const PATH = window.RL_PATH || [];
-  const OWN = window.RL_OWN || [];
-  const SHARED = window.RL_SHARED || [];
+  let PATH = window.RL_PATH || [];
+  let OWN = window.RL_OWN || [];
+  let SHARED = window.RL_SHARED || [];
   const L = window.RLLookup;
+
+  /* ---------------- iPhone app (Capacitor) — all of this is inert on the website ---------------- */
+  const NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+  const LN = NATIVE && window.capacitorLocalNotifications ? window.capacitorLocalNotifications.LocalNotifications : null;
+  const BROWSER = NATIVE && window.capacitorBrowser ? window.capacitorBrowser.Browser : null;
+  const HAPTICS = NATIVE && window.capacitorHaptics ? window.capacitorHaptics.Haptics : null;
+  const REMOTE = "https://farabi1038.github.io/research-lingo/"; // the app pulls fresh paper lists from the live site
+  const DATA_CACHE = "research-lingo-data-v1";
+  if (NATIVE) { // use the most recently downloaded lists, if any
+    try {
+      const c = JSON.parse(localStorage.getItem(DATA_CACHE) || "null");
+      if (c) { if (c.path && c.path.length) PATH = c.path; if (Array.isArray(c.own)) OWN = c.own; if (Array.isArray(c.shared)) SHARED = c.shared; }
+    } catch (e) { /* ignore a corrupt cache */ }
+  }
+  function parseDataJs(text) { // "window.RL_X = [...];" -> array, without eval
+    const i = String(text || "").indexOf("="), j = String(text || "").lastIndexOf("]");
+    if (i < 0 || j < i) return null;
+    try {
+      const arr = JSON.parse(text.slice(i + 1, j + 1));
+      return Array.isArray(arr) && arr.every((x) => x && typeof x.id === "string" && typeof x.t === "string") ? arr : null;
+    } catch (e) { return null; }
+  }
+  async function refreshRemoteData(force) {
+    if (!NATIVE || navigator.onLine === false) return;
+    let c = {};
+    try { c = JSON.parse(localStorage.getItem(DATA_CACHE) || "{}") || {}; } catch (e) { c = {}; }
+    if (!force && c.at && Date.now() - c.at < 6 * 3600e3) return;
+    const get = (f) => fetch(REMOTE + "data/" + f + "?t=" + Date.now()).then((r) => (r.ok ? r.text() : "")).then(parseDataJs).catch(() => null);
+    const [path, own, shared] = await Promise.all([get("path.js"), get("own.js"), get("shared.js")]);
+    if (!path && !own && !shared) return;
+    const before = JSON.stringify([PATH, OWN, SHARED]);
+    if (path && path.length) PATH = path;
+    if (own) OWN = own;
+    if (shared) SHARED = shared;
+    try { localStorage.setItem(DATA_CACHE, JSON.stringify({ at: Date.now(), path: PATH, own: OWN, shared: SHARED })); } catch (e) { /* full */ }
+    if (JSON.stringify([PATH, OWN, SHARED]) !== before) { renderAll(); toast("Paper lists updated"); }
+  }
+  let remTimer = null;
+  function queueReminders() { if (LN) { clearTimeout(remTimer); remTimer = setTimeout(scheduleReminders, 1200); } }
+  async function scheduleReminders() { // one notification per day for the next week, skipping days already done
+    if (!LN) return;
+    try { await LN.cancel({ notifications: Array.from({ length: 7 }, (_, i) => ({ id: 700 + i })) }); } catch (e) { /* none pending */ }
+    const r = state.settings.reminder;
+    if (!r || !r.on) return;
+    const s = E.computeStreak(state), hm = String(r.time || "20:00").split(":").map(Number), now = new Date(), notes = [];
+    for (let i = 0; i < 7; i++) {
+      const at = E.parseDay(E.addDays(E.today(), i)); at.setHours(hm[0] || 0, hm[1] || 0, 0, 0);
+      if (at <= now || (i === 0 && s.todayMet)) continue;
+      const body = i === 0
+        ? (s.current ? `${Math.max(0, s.goal - s.todayXp)} XP to go to keep your ${s.current}-day streak.` : `${s.goal} XP today starts a new streak.`)
+        : "One focused session keeps the chain going. Your next stop is waiting.";
+      notes.push({ id: 700 + i, title: i === 0 && s.atRisk ? "Your streak ends at midnight" : "Time to read", body, schedule: { at, allowWhileIdle: true } });
+    }
+    if (notes.length) { try { await LN.schedule({ notifications: notes }); } catch (e) { /* permission revoked */ } }
+  }
+  const haptic = (kind) => { if (HAPTICS) (kind === "success" ? HAPTICS.notification({ type: "SUCCESS" }) : HAPTICS.impact({ style: "MEDIUM" })).catch(() => {}); };
   const LIST_COLORS = ["#0369a1", "#be185d", "#4d7c0f", "#7c2d12", "#6d28d9", "#0f766e"];
   const OWN_NAMES = ["Ibne Farabi Shihab", "Sanjeda Akter"];
-  const KEY = "research-lingo-v1";
+  const LEGACY_KEY = "research-lingo-v1"; // single-user storage from before profiles existed
 
   const THREAD_ICON = {
     "Compression & efficient inference": "🗜️",
@@ -55,6 +111,50 @@
   const fmtDay = (k, opts) => E.parseDay(k).toLocaleDateString(undefined, opts || { weekday: "short", month: "short", day: "numeric" });
   const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
 
+  /* ---------------- profiles: everyone on a device keeps their own track & progress ---------------- */
+  const PROFILES_KEY = "research-lingo-profiles";
+  const PROFILE_COLORS = ["#e4572e", "#2563eb", "#7c3aed", "#0d9488", "#be185d", "#b45309"];
+  const profKey = (id) => "research-lingo:" + id;
+  const initials = (n) => String(n || "").trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase() || "?";
+  function saveProfiles(p) { try { localStorage.setItem(PROFILES_KEY, JSON.stringify(p || profiles)); } catch (e) { /* storage blocked */ } }
+  function loadProfiles() {
+    let p = null;
+    try { p = JSON.parse(localStorage.getItem(PROFILES_KEY) || "null"); } catch (e) { p = null; }
+    if (!p || !Array.isArray(p.list)) {
+      p = { active: null, list: [] };
+      const legacy = localStorage.getItem(LEGACY_KEY);
+      if (legacy) { // carry over progress from the single-user version
+        const id = "p" + E.uid();
+        p.list.push({ id, name: "Me", color: PROFILE_COLORS[0], createdAt: E.today() });
+        localStorage.setItem(profKey(id), legacy);
+        p.active = id;
+      }
+      saveProfiles(p);
+    }
+    p.list = p.list.filter((x) => x && x.id && typeof x.name === "string");
+    if (!p.list.some((x) => x.id === p.active)) p.active = null;
+    return p;
+  }
+  let profiles = loadProfiles();
+  const activeProfile = () => profiles.list.find((x) => x.id === profiles.active) || null;
+  const findProfile = (name) => profiles.list.find((x) => x.name.trim().toLowerCase() === String(name || "").trim().toLowerCase());
+  function createProfile(name) {
+    name = String(name || "").replace(/\s+/g, " ").trim().slice(0, 40);
+    if (!name) return null;
+    const existing = findProfile(name);
+    if (existing) return existing;
+    const prof = { id: "p" + E.uid(), name, color: PROFILE_COLORS[profiles.list.length % PROFILE_COLORS.length], createdAt: E.today() };
+    profiles.list.push(prof); saveProfiles();
+    return prof;
+  }
+  { // a personal link  …/?u=Name  opens (or creates) that person's profile
+    const u = new URLSearchParams(location.search).get("u");
+    const prof = u && (findProfile(u) || createProfile(u));
+    if (prof) { profiles.active = prof.id; saveProfiles(); }
+  }
+  let KEY = profiles.active ? profKey(profiles.active) : null;
+  const personalLink = (name) => appUrl() + "?u=" + encodeURIComponent(name);
+
   /* ---------------- state ---------------- */
   let state = load();
   const ui = {
@@ -72,6 +172,7 @@
     out.settings = Object.assign({}, base.settings, s.settings);
     ["hiddenUnits", "collapsedUnits"].forEach((k) => { if (!Array.isArray(out.settings[k])) out.settings[k] = []; });
     out.timer = s.timer && typeof s.timer.start === "number" && s.timer.paperId ? s.timer : null;
+    out.settings.reminder = Object.assign({ on: false, time: "20:00" }, s.settings && s.settings.reminder);
     out.goalByDate = s.goalByDate && typeof s.goalByDate === "object" ? s.goalByDate : {};
     out.papers = s.papers && typeof s.papers === "object" ? s.papers : {};
     out.log = (Array.isArray(s.log) ? s.log : []).filter((e) =>
@@ -84,6 +185,7 @@
 
   function load() {
     let s = null;
+    if (!KEY) return normalize(E.emptyState()); // nobody chosen yet: placeholder, never saved
     try { s = normalize(JSON.parse(localStorage.getItem(KEY) || "null")); } catch (e) { s = null; }
     if (s) return s;
     // First run: carry over "Your progress" from the spreadsheet (no XP -- streaks start today).
@@ -96,8 +198,10 @@
   }
 
   function save() {
+    if (!KEY) return;
     try { localStorage.setItem(KEY, JSON.stringify(state)); }
     catch (e) { toast("⚠️ Couldn't save — storage is blocked or full. Export a backup!"); }
+    queueReminders();
   }
 
   const allPapers = () => E.allPathPapers(state, PATH, OWN, SHARED);
@@ -105,8 +209,9 @@
   const findDup = (id, title) => allPapers().find((p) => (id && p.id === id) || (title && normTitle(p.t) === normTitle(title)));
   const customLists = () => Array.from(new Set(state.custom.map((c) => c.list).filter(Boolean)));
   const repoInfo = () => { // https://<owner>.github.io/<repo>/ -> owner/repo
-    const m = location.hostname.match(/^([\w-]+)\.github\.io$/);
-    const repo = location.pathname.split("/").filter(Boolean)[0];
+    const u = new URL(NATIVE ? REMOTE : location.href);
+    const m = u.hostname.match(/^([\w-]+)\.github\.io$/);
+    const repo = u.pathname.split("/").filter(Boolean)[0];
     return m && repo ? { owner: m[1], repo } : null;
   };
   const appUrl = () => location.origin + location.pathname.replace(/index\.html$/, "");
@@ -151,9 +256,53 @@
     return papers.find((p) => st(p) === "reading") || papers.find((p) => st(p) === "not_started") || null;
   }
 
+  function useProfile(id) {
+    if (KEY) save();
+    profiles.active = id; saveProfiles();
+    KEY = id ? profKey(id) : null;
+    state = load();
+    if (KEY) { initBadges(); save(); checkNotices(); }
+    ui.sheet = null; ui.showAllLog = false; ui.celebrations = [];
+    ui.add = { mode: "link", list: "", q: "", status: "idle", results: [], parsed: null, bulk: "", bulkMsg: "", prefill: null };
+    closeSheet();
+    ui.tab = "path";
+    history.replaceState(null, "", location.pathname + "#path"); // drop ?u= so a reload keeps this choice
+    window.scrollTo(0, 0);
+    renderAll();
+    if (KEY && ui.pendingAdd) { const v = ui.pendingAdd; ui.pendingAdd = null; ui.add.mode = "link"; openSheet({ type: "add" }); runLookup(v); }
+  }
+
+  function profileSummary(prof) {
+    let s = null;
+    try { s = normalize(JSON.parse(localStorage.getItem(profKey(prof.id)) || "null")); } catch (e) { s = null; }
+    if (!s) return "New";
+    const st = E.computeStreak(s);
+    return `${s.settings.track ? trackOf(s.settings.track).name : "No track yet"} · ${st.current}-day streak · ${E.totalXp(s)} XP`;
+  }
+
+  function viewProfiles(first) {
+    return `<section class="picker">
+      <div class="eyebrow">${first ? "Welcome to Research Lingo" : "Profiles"}</div>
+      <h1 class="display">Who's reading?</h1>
+      <p class="lede">Everyone gets their own track, streak, notes and lists. Profiles live on this device only — nothing is uploaded.</p>
+      ${profiles.list.length ? `<div class="profiles">${profiles.list.map((prof) => `
+        <button class="profile ${prof.id === profiles.active ? "active" : ""}" data-act="use-profile" data-id="${esc(prof.id)}" style="--c:${prof.color}">
+          <span class="avatar" aria-hidden="true">${esc(initials(prof.name))}</span>
+          <span class="p-text"><span class="p-name">${esc(prof.name)}${prof.id === profiles.active ? ' <span class="tag">current</span>' : ""}</span>
+          <span class="p-meta">${esc(profileSummary(prof))}</span></span>
+        </button>`).join("")}</div>` : ""}
+      <form id="new-profile" class="new-profile">
+        <input name="name" maxlength="40" required placeholder="${profiles.list.length ? "Add another person" : "Your name"}" aria-label="Name" autocomplete="off">
+        <button class="btn primary" type="submit">${profiles.list.length ? "Add" : "Start"}</button>
+      </form>
+      ${/^https?:$/.test(location.protocol) ? `<p class="hint">Each person can bookmark their own link to open straight into their profile, for example <code>${esc(personalLink("Sanjeda"))}</code>.</p>` : ""}
+    </section>`;
+  }
+
   /* ---------------- rendering ---------------- */
   function renderAll() {
     hideTip();
+    document.body.classList.toggle("no-profile", !KEY);
     const d = derive();
     renderTop(d);
     renderView(d);
@@ -166,7 +315,11 @@
   function renderTop(d) {
     const s = d.streak;
     const cls = s.todayMet ? "lit" : s.atRisk ? "risk" : "";
+    const me = activeProfile();
+    if (!KEY || !me) { $("#top-stats").innerHTML = ""; return; }
     $("#top-stats").innerHTML = `
+      <button class="who" data-act="tab" data-tab="who" title="${esc(me.name)} — switch profile" aria-label="Profile: ${esc(me.name)}. Switch profile">
+        <span class="avatar sm" style="--c:${me.color}" aria-hidden="true">${esc(initials(me.name))}</span></button>
       <button class="stat streak ${cls}" data-act="tab" data-tab="stats"
         title="${s.todayMet ? "Streak extended today" : s.atRisk ? "Streak at risk — read today" : "Day streak"}"
         aria-label="${s.current} day streak">${ICON.streak}<b>${s.current}</b><small>d</small></button>
@@ -178,7 +331,9 @@
   function renderView(d) {
     const v = $("#view");
     if (ui.tab === "library" && $("#lib-q")) { renderLibResults(); return; }
-    if (ui.tab === "path") v.innerHTML = d.track ? viewPath(d) : viewPicker(d, true);
+    if (!KEY) { v.innerHTML = viewProfiles(true); return; }
+    if (ui.tab === "who") v.innerHTML = viewProfiles(false);
+    else if (ui.tab === "path") v.innerHTML = d.track ? viewPath(d) : viewPicker(d, true);
     else if (ui.tab === "library") { v.innerHTML = viewLibraryShell(); initLibrary(); }
     else if (ui.tab === "stats") v.innerHTML = viewStats(d);
     else v.innerHTML = viewSettings(d);
@@ -706,7 +861,20 @@
   function viewSettings() {
     const g = state.settings.dailyGoal;
     const daysSinceBackup = state.lastBackup ? Math.round((E.parseDay(E.today()) - E.parseDay(state.lastBackup)) / 864e5) : null;
+    const me = activeProfile() || { name: "", color: "#888" };
     return `
+      <section class="card">
+        <h3>Profile</h3>
+        <div class="profile-row"><span class="avatar" style="--c:${me.color}" aria-hidden="true">${esc(initials(me.name))}</span>
+          <input id="profile-name" value="${esc(me.name)}" maxlength="40" aria-label="Profile name"></div>
+        <p class="hint">Your track, streak, XP, notes and lists belong to this profile only.${/^https?:$/.test(location.protocol) ? ` Personal link: <code>${esc(personalLink(me.name))}</code>` : ""}</p>
+        <div class="btn-row">
+          <button class="btn small" data-act="tab" data-tab="who">Switch / add person</button>
+          ${/^https?:$/.test(location.protocol) ? `<button class="btn small ghost" data-act="copy-link">📋 Copy my link</button>` : ""}
+          <button class="btn small ghost danger" data-act="delete-profile">Delete profile</button>
+        </div>
+      </section>
+
       <section class="card">
         <h3>Daily goal</h3>
         <p class="hint">How much XP keeps your streak alive each day. Start small — consistency beats intensity.</p>
@@ -716,6 +884,14 @@
         </div>
         <p class="hint">XP: ${Object.values(E.ACTIONS).filter((a) => !a.hidden).map((a) => `${a.icon} ${esc(a.label)} +${a.xp}`).join(" · ")} · 📑 each section +${E.ACTIONS.section.xp} · ⏱️ focus timer 0.8 / min</p>
       </section>
+
+      ${NATIVE ? `<section class="card">
+        <h3>Daily reminder</h3>
+        <p class="hint">A notification on days you haven't reached your goal yet. Once you've read, today's reminder is skipped.</p>
+        <label class="check"><input type="checkbox" id="rem-on" ${state.settings.reminder.on ? "checked" : ""}> Remind me</label>
+        <label class="inline-label">at <input type="time" id="rem-time" value="${esc(state.settings.reminder.time)}"></label>
+        <button class="btn small ghost" data-act="refresh-data">↻ Update paper lists now</button>
+      </section>` : ""}
 
       <section class="card">
         <h3>Weekly paper goal</h3>
@@ -737,8 +913,8 @@
           <li><b>Many at once:</b> <i>＋ Add → Paste many / BibTeX</i>. Paste a list of links or titles, or BibTeX from Google Scholar, Zotero or DBLP.</li>
           <li><b>From the Library:</b> search all ${catalog ? catalog.length.toLocaleString() : "2,400+"} catalog papers → <i>＋ Add to path</i>.</li>
           ${/^https?:$/.test(location.protocol) ? `<li><b>Bookmark button (computer):</b> drag this to your bookmarks bar: <a class="bookmarklet" href="${esc(`javascript:(function(){window.open('${appUrl()}#add='+encodeURIComponent(location.href),'_blank')})()`)}" data-act="noop">＋ Research Lingo</a>. Click it on any paper page.</li>
-          <li><b>Share from Android:</b> install the app, then use <i>Share → Research Lingo</i> from any paper page.</li>
-          <li><b>iPhone:</b> copy the paper link, open the app, tap <i>＋ Add → 📋 Paste</i>.</li>` : ""}
+          <li><b>Share from Android:</b> install the app, then use <i>Share → Research Lingo</i> from any paper page.</li>` : ""}
+          ${NATIVE || /^https?:$/.test(location.protocol) ? `<li><b>iPhone:</b> copy the paper link, open the app, tap <i>＋ Add → 📋 Paste from clipboard</i>.</li>` : ""}
         </ul>
       </section>
 
@@ -763,7 +939,7 @@
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" ${NATIVE ? "hidden" : ""}>
         <h3>Install on your phone</h3>
         <ul class="plain">
           <li><b>iPhone (Safari):</b> Share → <i>Add to Home Screen</i>.</li>
@@ -780,7 +956,7 @@
 
       <section class="card">
         <h3>Danger zone</h3>
-        <button class="btn danger" data-act="reset">Reset all progress</button>
+        <button class="btn danger" data-act="reset">Reset ${esc(me.name)}'s progress</button>
       </section>`;
   }
 
@@ -791,6 +967,7 @@
     save();
     const after = derive();
     const a = E.ACTIONS[action];
+    haptic();
     toast(`+${entry.xp} XP · ${action === "timer" ? `Focus timer (${entry.minutes} min)` : action === "section" ? `Section: ${entry.section}` : a.label}`);
 
     const extra = [];
@@ -950,6 +1127,7 @@
     }
     if (!v) return false;
     history.replaceState(null, "", location.pathname + "#path");
+    if (!KEY) { ui.pendingAdd = v.trim(); toast("Choose who's reading first — then the paper is added"); return false; }
     ui.tab = "path";
     ui.add.mode = "link";
     openSheet({ type: "add" });
@@ -989,7 +1167,8 @@
 
   function exportBackup() {
     const json = JSON.stringify(state, null, 2);
-    const name = `research-lingo-backup-${E.today()}.json`;
+    const who = ((activeProfile() || {}).name || "me").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    const name = `research-lingo-${who}-${E.today()}.json`;
     const done = () => { state.lastBackup = E.today(); save(); renderAll(); };
     const file = typeof File === "function" ? new File([json], name, { type: "application/json" }) : null;
     if (file && navigator.canShare && navigator.canShare({ files: [file] }) && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)) {
@@ -1044,14 +1223,23 @@
       <button class="btn primary block" data-act="cel-close">Continue</button></div>`;
     o.hidden = false;
     o.querySelector("button").focus();
+    haptic("success");
   }
 
   /* ---------------- events ---------------- */
   function go(tab) {
-    if (!["path", "library", "stats", "settings"].includes(tab)) tab = "path";
+    if (!["path", "library", "stats", "settings", "who"].includes(tab)) tab = "path";
     if (location.hash !== "#" + tab) location.hash = tab; // triggers hashchange
     else { ui.tab = tab; renderAll(); }
   }
+
+  // In the iPhone app, open papers in an in-app Safari sheet instead of leaving the app.
+  if (BROWSER) document.addEventListener("click", (ev) => {
+    const a = ev.target.closest && ev.target.closest('a[href^="http"]');
+    if (!a) return;
+    ev.preventDefault(); ev.stopPropagation();
+    BROWSER.open({ url: a.href }).catch(() => { window.open(a.href, "_blank"); });
+  }, true);
 
   document.addEventListener("click", (ev) => {
     const el = ev.target.closest("[data-act]");
@@ -1142,10 +1330,27 @@
         break;
       }
       case "noop": ev.preventDefault(); toast("Drag this button to your bookmarks bar"); break;
+      case "use-profile": useProfile(id); toast(`Hi, ${(activeProfile() || {}).name || ""}`); break;
+      case "copy-link": {
+        const link = personalLink((activeProfile() || {}).name || "");
+        (navigator.clipboard ? navigator.clipboard.writeText(link) : Promise.reject()).then(() => toast("Link copied — bookmark it or add it to your home screen"), () => prompt("Your personal link:", link));
+        break;
+      }
+      case "delete-profile": {
+        const me = activeProfile();
+        if (!me) break;
+        if ((prompt(`Delete ${me.name}'s profile and all their progress on this device?\nType the name to confirm.`) || "").trim().toLowerCase() !== me.name.toLowerCase()) break;
+        localStorage.removeItem(profKey(me.id));
+        profiles.list = profiles.list.filter((x) => x.id !== me.id); saveProfiles();
+        KEY = null; useProfile(null);
+        toast("Profile deleted");
+        break;
+      }
+      case "refresh-data": refreshRemoteData(true).then(() => toast("Paper lists are up to date")); break;
       case "set-goal": E.setGoal(state, +el.dataset.xp); save(); renderAll(); toast(`Daily goal: ${el.dataset.xp} XP`); break;
       case "export": exportBackup(); break;
       case "reset":
-        if (prompt("This deletes your streak, XP, notes and added papers on this device.\nType RESET to confirm.") === "RESET") {
+        if (prompt("This deletes this profile's streak, XP, notes and added papers on this device.\nType RESET to confirm.") === "RESET") {
           localStorage.removeItem(KEY); state = load(); initBadges(); save(); renderAll(); toast("Progress reset");
         }
         break;
@@ -1195,6 +1400,22 @@
         if (c) { c.list = listOf(v); save(); toast(`Moved to “${v}”`); renderAll(); }
       }
     }
+    else if (t.id === "profile-name") {
+      const me = activeProfile(), v = t.value.replace(/\s+/g, " ").trim().slice(0, 40), other = findProfile(v);
+      if (!me) return;
+      if (!v || (other && other.id !== me.id)) { t.value = me.name; toast(v ? "Another profile already has that name" : "Name can't be empty"); return; }
+      me.name = v; saveProfiles(); renderAll(); toast("Name saved");
+    }
+    else if (t.id === "rem-on") {
+      if (t.checked && LN) {
+        LN.requestPermissions().then((perm) => {
+          const ok = perm && perm.display === "granted";
+          state.settings.reminder.on = ok; save(); renderAll();
+          toast(ok ? `Reminder set for ${state.settings.reminder.time}` : "Notifications are off — allow them in iPhone Settings → Research Lingo");
+        }, () => { state.settings.reminder.on = false; save(); renderAll(); });
+      } else { state.settings.reminder.on = false; save(); toast("Reminder off"); }
+    }
+    else if (t.id === "rem-time") { state.settings.reminder.time = t.value || "20:00"; save(); toast(`Reminder at ${state.settings.reminder.time}`); }
     else if (t.id === "bib-file" && t.files[0]) {
       const r = new FileReader();
       r.onload = () => { ui.add.bulk = String(r.result || ""); renderSheet(); bulkAdd(); };
@@ -1203,6 +1424,12 @@
   });
 
   document.addEventListener("submit", (ev) => {
+    if (ev.target.id === "new-profile") {
+      ev.preventDefault();
+      const prof = createProfile(new FormData(ev.target).get("name"));
+      if (prof) { useProfile(prof.id); toast(`Welcome, ${prof.name} — choose your track`); }
+      return;
+    }
     if (ev.target.id === "add-form") { ev.preventDefault(); addManual(ev.target); }
     else if (ev.target.id === "lookup-form") { ev.preventDefault(); runLookup(($("#lookup-q") || {}).value || ui.add.q); }
   });
@@ -1234,7 +1461,7 @@
   window.addEventListener("hashchange", () => {
     if (handleDeepLink()) { renderAll(); return; }
     ui.tab = (location.hash || "#path").slice(1);
-    if (!["path", "library", "stats", "settings"].includes(ui.tab)) ui.tab = "path";
+    if (!["path", "library", "stats", "settings", "who"].includes(ui.tab)) ui.tab = "path";
     window.scrollTo(0, 0);
     renderAll();
   });
@@ -1245,6 +1472,7 @@
     if (document.hidden) return;
     if (E.today() !== lastDay) { lastDay = E.today(); checkNotices(); }
     renderAll();
+    if (NATIVE) { refreshRemoteData(); queueReminders(); }
   });
 
   /* ---------------- boot ---------------- */
@@ -1257,13 +1485,12 @@
   if (!PATH.length) {
     $("#view").innerHTML = `<p class="empty">No papers found. Run <code>python3 tools/import_xlsx.py "your.xlsx"</code> to generate <code>data/path.js</code>.</p>`;
   }
-  initBadges();
-  save();
-  checkNotices();
+  if (KEY) { initBadges(); save(); checkNotices(); }
   ui.tab = (location.hash || "#path").slice(1);
-  if (!["path", "library", "stats", "settings"].includes(ui.tab)) ui.tab = "path";
+  if (!["path", "library", "stats", "settings", "who"].includes(ui.tab)) ui.tab = "path";
   renderAll();
   if (handleDeepLink()) renderAll();
+  if (NATIVE) { refreshRemoteData(); queueReminders(); }
 
   if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
     navigator.serviceWorker.register("sw.js").catch(() => {});
